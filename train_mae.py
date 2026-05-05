@@ -69,20 +69,18 @@ device = "cuda" if torch.cuda.is_available() else "cpu"
 print(f"Device: {device}  |  GPU: {args.gpu}")
 
 # ── Dataset ───────────────────────────────────────────────────────────────────
-if a.get("enabled", True):
-    dataset = AugmentedDataset(
-        CityscapesDataset(data_dir=d["data_dir"], get_labels=False),
-        crop_size          = d["img_size"],
-        p_flip             = a.get("p_flip",             0.5),
-        jitter_brightness  = a.get("jitter_brightness",  0.2),
-        jitter_contrast    = a.get("jitter_contrast",    0.2),
-        jitter_saturation  = a.get("jitter_saturation",  0.2),
-        jitter_hue         = a.get("jitter_hue",         0.05),
-        blur_sigma         = (a.get("blur_sigma_min", 0.1), a.get("blur_sigma_max", 0.5)),
-        max_rotation       = a.get("max_rotation",       5.0),
-    )
-else:
-    dataset = CityscapesDataset(data_dir=d["data_dir"], get_labels=False)
+dataset = AugmentedDataset(
+    CityscapesDataset(data_dir=d["data_dir"], get_labels=False),
+    enabled            = a.get("enabled",           True),
+    crop_size          = d["img_size"],
+    p_flip             = a.get("p_flip",             0.5),
+    jitter_brightness  = a.get("jitter_brightness",  0.2),
+    jitter_contrast    = a.get("jitter_contrast",    0.2),
+    jitter_saturation  = a.get("jitter_saturation",  0.2),
+    jitter_hue         = a.get("jitter_hue",         0.05),
+    blur_sigma         = (a.get("blur_sigma_min", 0.1), a.get("blur_sigma_max", 0.5)),
+    max_rotation       = a.get("max_rotation",       5.0),
+)
 loader  = DataLoader(
     dataset,
     batch_size=d["batch_size"],
@@ -209,36 +207,40 @@ def gradient_penalty(disc, real, fake):
 _denorm = lambda t: t.mul(0.5).add(0.5).clamp(0, 1)
 
 
-def _save_progress_plot(mae, imgs, save_path):
+def _save_progress_plot(mae, imgs, targets, save_path):
     mae.eval()
     with torch.no_grad():
-        x = imgs[:4]
+        x   = imgs[:4]
+        tgt = targets[:4]
         pred, mask, _, _ = mae(x)
 
-        B, C, H, W = x.shape
+        B, C, H, W = tgt.shape
         P  = patch_size
         h  = H // P
 
-        target      = x.reshape(B, C, h, P, h, P).permute(0, 2, 4, 1, 3, 5).reshape(B, h*h, C*P*P)
-        tgt_ch      = target.reshape(B, h*h, C, P*P)
-        pmean       = tgt_ch.mean(dim=-1, keepdim=True)                          # (B, N, C, 1)
+        tgt_patches = tgt.reshape(B, C, h, P, h, P).permute(0, 2, 4, 1, 3, 5).reshape(B, h*h, C*P*P)
+        tgt_ch      = tgt_patches.reshape(B, h*h, C, P*P)
+        pmean       = tgt_ch.mean(dim=-1, keepdim=True)
         pstd        = (tgt_ch.var(dim=-1, keepdim=True, unbiased=False) + 1e-6).sqrt()
         pred_denorm = (pred.reshape(B, h*h, C, P*P) * pstd + pmean).reshape(B, h*h, C*P*P)
 
         m_exp       = mask.unsqueeze(-1)
-        masked_view = mae.unpatchify(target * (1 - m_exp))
-        blended     = mae.unpatchify(target * (1 - m_exp) + pred_denorm * m_exp)
+        masked_view = mae.unpatchify(tgt_patches * (1 - m_exp))
+        blended     = mae.unpatchify(tgt_patches * (1 - m_exp) + pred_denorm * m_exp)
 
-    fig, axes = plt.subplots(B, 3, figsize=(9, 3 * B))
+    fig, axes = plt.subplots(B, 4, figsize=(12, 3 * B))
     if B == 1:
         axes = axes[None]
     for i in range(B):
         axes[i, 0].imshow(_denorm(x[i]).cpu().permute(1, 2, 0).numpy())
-        axes[i, 0].set_title("Original");     axes[i, 0].axis("off")
-        axes[i, 1].imshow(_denorm(masked_view[i]).cpu().permute(1, 2, 0).numpy())
-        axes[i, 1].set_title("Masked input"); axes[i, 1].axis("off")
-        axes[i, 2].imshow(_denorm(blended[i]).cpu().permute(1, 2, 0).numpy())
-        axes[i, 2].set_title("MAE Recon");    axes[i, 2].axis("off")
+        axes[i, 0].set_title("Input (augmented)"); axes[i, 0].axis("off")
+        axes[i, 1].imshow(_denorm(tgt[i]).cpu().permute(1, 2, 0).numpy())
+        axes[i, 1].set_title("Target");            axes[i, 1].axis("off")
+        axes[i, 2].imshow(_denorm(masked_view[i]).cpu().permute(1, 2, 0).numpy())
+        axes[i, 2].set_title("Masked target");     axes[i, 2].axis("off")
+        axes[i, 3].imshow(_denorm(blended[i]).cpu().permute(1, 2, 0).numpy())
+        axes[i, 3].set_title("MAE Recon");         axes[i, 3].axis("off")
+    fig.tight_layout()
     fig.savefig(save_path, dpi=80, bbox_inches="tight")
     plt.close(fig)
     mae.train()
@@ -268,8 +270,9 @@ for epoch in range(start_epoch, t["epochs"]):
     loop = tqdm(loader, desc=f"Epoch {epoch}/{t['epochs'] - 1}",
                 dynamic_ncols=True, leave=True)
 
-    for imgs, _ in loop:
-        imgs = imgs.to(device, non_blocking=True)
+    for imgs, targets, _ in loop:
+        imgs    = imgs.to(device, non_blocking=True)
+        targets = targets.to(device, non_blocking=True)
 
         # ── Discriminator steps ───────────────────────────────────────────
         if use_disc:
@@ -278,7 +281,7 @@ for epoch in range(start_epoch, t["epochs"]):
 
             with torch.no_grad():
                 pred_d, _, _, ids_masked_d = mae(imgs)
-            real_p, fake_p = get_masked_patches(imgs, pred_d, ids_masked_d)
+            real_p, fake_p = get_masked_patches(targets, pred_d, ids_masked_d)
 
             wgan_acc = gp_acc = drift_acc = feat_acc = 0.0
             for _ in range(t["n_critic"]):
@@ -320,7 +323,7 @@ for epoch in range(start_epoch, t["epochs"]):
         mae_loss = torch.tensor(0.0, device=device)
 
         if use_mae_feat:
-            real_p_mae, fake_p_mae = get_masked_patches(imgs, pred, ids_masked)
+            real_p_mae, fake_p_mae = get_masked_patches(targets, pred, ids_masked)
             with torch.no_grad():
                 _, feat_real_target = disc(real_p_mae)
             _, feat_fake_mae = disc(fake_p_mae)
@@ -331,10 +334,10 @@ for epoch in range(start_epoch, t["epochs"]):
             totals["mae_feat"] += mae_feat_loss.item()
 
         if use_mse:
-            B, C, H, W = imgs.shape
+            B, C, H, W = targets.shape
             h = H // patch_size
             P = patch_size
-            target  = imgs.reshape(B, C, h, P, h, P).permute(0, 2, 4, 1, 3, 5).reshape(B, h*h, C*P*P)
+            target  = targets.reshape(B, C, h, P, h, P).permute(0, 2, 4, 1, 3, 5).reshape(B, h*h, C*P*P)
             tgt_ch  = target.reshape(B, h*h, C, P*P)
             pmean   = tgt_ch.mean(dim=-1, keepdim=True)                          # (B, N, C, 1)
             pstd    = (tgt_ch.var(dim=-1, keepdim=True, unbiased=False) + 1e-6).sqrt()
@@ -358,7 +361,7 @@ for epoch in range(start_epoch, t["epochs"]):
             ep_dir = os.path.join(plots_dir, f"e{epoch:03d}")
             os.makedirs(ep_dir, exist_ok=True)
             _save_progress_plot(
-                mae, imgs,
+                mae, imgs, targets,
                 save_path=os.path.join(ep_dir, f"s{global_step:06d}.png"),
             )
 

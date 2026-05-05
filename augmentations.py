@@ -8,31 +8,35 @@ class AugmentedDataset(Dataset):
     """
     Wraps any dataset that returns (image, label) with image in [-1, 1] tanh space.
 
-    Augmentations applied in order:
-      1. RandomCrop        — shifts the patch grid on every iteration
-      2. RandomHorizontalFlip
-      3. ColorJitter       — mild brightness / contrast / saturation / hue
-      4. GaussianBlur      — very mild, kernel 3x3
-      5. RandomRotation    — tiny angle so the same pixels never land in the same spots
+    Always returns (input_img, target_img, label).
+
+    Geometric augmentations (crop, flip, rotation) are applied identically to
+    both input and target so they stay spatially aligned.
+
+    Appearance augmentations (color jitter, gaussian blur) are applied ONLY to
+    the input — the target keeps the original colours.  This forces the encoder
+    to learn colour/brightness-invariant features: it must reconstruct the true
+    appearance from a shifted input.
+
+    When enabled=False both output images are the unmodified original.
     """
 
     def __init__(
         self,
         base_dataset: Dataset,
+        enabled: bool    = True,
         crop_size: int   = 224,
         p_flip: float    = 0.5,
-        # ColorJitter — operates in [0,1] so we convert temporarily
         jitter_brightness: float = 0.2,
         jitter_contrast:   float = 0.2,
         jitter_saturation: float = 0.2,
         jitter_hue:        float = 0.05,
-        # GaussianBlur
         blur_kernel: int         = 3,
         blur_sigma: tuple        = (0.1, 0.5),
-        # Rotation
         max_rotation: float      = 5.0,
     ):
         self.base         = base_dataset
+        self.enabled      = enabled
         self.crop_size    = crop_size
         self.p_flip       = p_flip
         self.blur_kernel  = blur_kernel
@@ -54,27 +58,39 @@ class AugmentedDataset(Dataset):
         img, label = self.base[idx]
         # img: (C, H, W) float32 in [-1, 1]
 
-        # 1. Random crop
-        i, j, h, w = torch.randint(0, img.shape[-2] - self.crop_size + 1, (1,)).item(), \
-                     torch.randint(0, img.shape[-1] - self.crop_size + 1, (1,)).item(), \
-                     self.crop_size, self.crop_size
-        img = TF.crop(img, i, j, h, w)
+        if not self.enabled:
+            return img, img, label
 
-        # 2. Horizontal flip
+        # ── Geometric augmentations — applied to both input and target ────────
+
+        # 1. Random crop (same region for both)
+        i = torch.randint(0, img.shape[-2] - self.crop_size + 1, (1,)).item()
+        j = torch.randint(0, img.shape[-1] - self.crop_size + 1, (1,)).item()
+        img = TF.crop(img, i, j, self.crop_size, self.crop_size)
+
+        # target branches off here — same crop, no appearance changes
+        target = img.clone()
+
+        # 2. Horizontal flip (same decision for both)
         if random.random() < self.p_flip:
-            img = TF.hflip(img)
+            img    = TF.hflip(img)
+            target = TF.hflip(target)
 
-        # 3. Color jitter — ColorJitter expects [0, 1]
+        # 3. Small rotation (same angle for both)
+        angle  = random.uniform(-self.max_rotation, self.max_rotation)
+        img    = TF.rotate(img,    angle, fill=0.0)
+        target = TF.rotate(target, angle, fill=0.0)
+
+        # ── Appearance augmentations — input only ─────────────────────────────
+
+        # 4. Color jitter (ColorJitter expects [0, 1])
         img = img.mul(0.5).add(0.5)
         img = self.jitter(img)
         img = img.sub(0.5).mul(2.0)
 
-        # 4. Gaussian blur
+        # 5. Gaussian blur
         sigma = random.uniform(*self.blur_sigma)
-        img = TF.gaussian_blur(img, kernel_size=self.blur_kernel, sigma=sigma)
+        if sigma > 0:
+            img = TF.gaussian_blur(img, kernel_size=self.blur_kernel, sigma=sigma)
 
-        # 5. Small rotation — fill with 0.0 (mid-grey in tanh space)
-        angle = random.uniform(-self.max_rotation, self.max_rotation)
-        img = TF.rotate(img, angle, fill=0.0)
-
-        return img, label
+        return img, target, label

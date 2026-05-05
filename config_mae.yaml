@@ -8,14 +8,14 @@ data:
 
 augmentation:
   enabled: true
-  p_flip: 0.1
-  jitter_brightness: 0.1
-  jitter_contrast: 0.1
-  jitter_saturation: 0.1
-  jitter_hue: 0.02
+  p_flip: 0.5
+  jitter_brightness: 0.3
+  jitter_contrast: 0.3
+  jitter_saturation: 0.3
+  jitter_hue: 0.05
   blur_sigma_min: 0.02
-  blur_sigma_max: 0.1
-  max_rotation: 2.0
+  blur_sigma_max: 0.2
+  max_rotation: 5.0
 
 model:
   patch_size: 8
@@ -23,7 +23,7 @@ model:
 
   # MAE encoder
   encoder_embed_dim: 768
-  encoder_depth: 12
+  encoder_depth: 16
   encoder_num_heads: 32
 
   # MAE decoder

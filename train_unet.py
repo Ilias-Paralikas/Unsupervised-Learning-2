@@ -2,7 +2,7 @@
 Usage
 -----
   python train_unet.py --mae_path runs/mae_disc/default_mae
-  python train_unet.py --mae_path runs/mae_disc/v1 --gpu 1
+  python train_unet.py --mae_path runs/mae_disc/v27 --gpu 1
   python train_unet.py --mae_path runs/mae_disc/v1 --load_run 3   # resume UNet run v3
   python train_unet.py --mae_path runs/mae_disc/v1 --k 12         # k-means clusters
   python train_unet.py --mae_path runs/mae_disc/v1 --attn_ratio 0.7
@@ -52,6 +52,7 @@ from CityScapes.datasets import CityscapesDataset
 
 from models          import MAE, UNet
 from file_management import get_version_folder, save_config, load_config
+from augmentations   import AugmentedDataset
 
 # ── Config ────────────────────────────────────────────────────────────────────
 CONFIG_FILE = os.path.join(os.path.dirname(__file__), "config_unet.yaml")
@@ -77,13 +78,30 @@ if not os.path.isdir(mae_path):
     raise FileNotFoundError(f"MAE run folder not found: {mae_path}")
 with open(os.path.join(mae_path, "config.yaml")) as f:
     mae_cfg = yaml.safe_load(f)
-mm = mae_cfg["model"]   # MAE architecture params
+mm      = mae_cfg["model"]   # MAE architecture params
+mae_aug = mae_cfg.get("augmentation", {})
+img_size = mae_cfg["data"]["img_size"]   # UNet sees same image size as MAE
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
-print(f"Device: {device}  |  GPU: {args.gpu}")
+print(f"Device: {device}  |  GPU: {args.gpu}  |  img_size: {img_size}")
 
-# ── Dataset ───────────────────────────────────────────────────────────────────
-dataset = CityscapesDataset(data_dir=d["data_dir"], get_labels=False)
+# ── Dataset — geometric augmentations matching the MAE's training config ──────
+# AugmentedDataset returns (appearance_input, geometric_target, label).
+# We use the geometric_target (crop + flip + rotation, no colour jitter/blur)
+# so the frozen MAE sees spatial configurations consistent with its training.
+dataset = AugmentedDataset(
+    CityscapesDataset(data_dir=d["data_dir"], get_labels=False),
+    enabled      = mae_aug.get("enabled",        True),
+    crop_size    = img_size,
+    p_flip       = mae_aug.get("p_flip",         0.5),
+    max_rotation = mae_aug.get("max_rotation",   5.0),
+    # appearance augmentations — zero-out so target == geometric-only
+    jitter_brightness  = 0.0,
+    jitter_contrast    = 0.0,
+    jitter_saturation  = 0.0,
+    jitter_hue         = 0.0,
+    blur_sigma         = (0.0, 0.0),
+)
 loader  = DataLoader(
     dataset,
     batch_size=d["batch_size"],
@@ -96,7 +114,7 @@ print(f"Dataset: {len(dataset)} samples  |  {len(loader)} batches/epoch")
 
 # ── Models ────────────────────────────────────────────────────────────────────
 mae = MAE(
-    img_size          = d["img_size"],
+    img_size          = img_size,
     patch_size        = mm["patch_size"],
     in_channels       = mm["in_channels"],
     encoder_embed_dim = mm["encoder_embed_dim"],
@@ -352,7 +370,8 @@ for epoch in range(start_epoch, t["epochs"]):
     loop = tqdm(loader, desc=f"Epoch {epoch}/{t['epochs'] - 1}",
                 dynamic_ncols=True, leave=True)
 
-    for imgs, _ in loop:
+    for _, imgs, _ in loop:
+        # imgs = geometric target (crop+flip+rotation, no colour jitter/blur)
         if _plot_batch is None:
             _plot_batch = imgs.detach().cpu()
         imgs = imgs.to(device, non_blocking=True)
