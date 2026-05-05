@@ -3,7 +3,8 @@ __pycache__/
 *.py[cod]
 *.pyo
 *.pyd
-
+.claude/
+.vscode/
 # Virtual environment
 venv/
 .venv/
@@ -20,3 +21,4 @@ runs/
 *.egg-info/
 dist/
 build/
+runs/

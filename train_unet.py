@@ -19,8 +19,9 @@ import argparse
 import os
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--mae_path", required=True,
-                    help="Path to a versioned MAE run folder (e.g. runs/mae_disc/v1)")
+parser.add_argument("--mae_path", default=None,
+                    help="Path to a versioned MAE run folder (e.g. runs/mae_disc/v1); "
+                         "required for new runs, loaded from saved config when resuming")
 parser.add_argument("--gpu",      default="1",  help="CUDA_VISIBLE_DEVICES value")
 parser.add_argument("--load_run", default=None, type=int,
                     help="Resume from an existing versioned UNet run folder")
@@ -65,15 +66,20 @@ version_folder = get_version_folder(OUTPUT_BASE, cfg["run_name"], load_run=args.
 
 if args.load_run is not None:
     cfg = load_config(version_folder)
+    mae_path = cfg["mae_path"]
+    print(f"Resuming with MAE from saved config: {mae_path}")
 else:
+    if args.mae_path is None:
+        raise ValueError("--mae_path is required when starting a new run")
+    cfg["mae_path"] = args.mae_path
     save_config(cfg, version_folder)
+    mae_path = args.mae_path
 
 d = cfg["data"]
 m = cfg["model"]
 t = cfg["training"]
 
 # ── Load MAE config from the provided run folder ──────────────────────────────
-mae_path = args.mae_path
 if not os.path.isdir(mae_path):
     raise FileNotFoundError(f"MAE run folder not found: {mae_path}")
 with open(os.path.join(mae_path, "config.yaml")) as f:
@@ -185,59 +191,55 @@ def extract_patch_features(feat_map: torch.Tensor, patch_size: int) -> torch.Ten
     return x.mean(dim=-1)
 
 
-def unet_consistency_loss(unet_out, attn, mask, ids_keep, ids_masked, patch_size):
+def attention_contrastive_loss(unet_out, attn, ids_keep, ids_masked, patch_size, top_x_pct):
     """
-    For each masked patch, maximise the attention-weighted cosine similarity to
-    visible patch features.  Visible features and attention are detached so
-    gradients only update masked-patch UNet outputs.
+    For each masked patch:
+      positives — top-x% visible patches by attention weight → maximise cosine similarity
+      negatives — bottom-x% visible patches by attention weight → minimise cosine similarity
+    Cosine similarities are weighted by attention magnitude, re-normalised within each group.
     """
-    patch_feats = extract_patch_features(unet_out, patch_size)   # (B, N, out_c)
-    B, N, out_c = patch_feats.shape
-    n_mask      = ids_masked.shape[1]
+    patch_feats = extract_patch_features(unet_out, patch_size)   # (B, N, C)
+    B, N, C = patch_feats.shape
+    n_vis   = ids_keep.shape[1]
+    n_mask  = ids_masked.shape[1]
 
     vis_feats = torch.gather(
         patch_feats, 1,
-        ids_keep.unsqueeze(-1).expand(-1, -1, out_c),
-    ).detach()                                                    # (B, n_vis, out_c)
-
+        ids_keep.unsqueeze(-1).expand(-1, -1, C),
+    )                                                             # (B, n_vis, C)
     msk_feats = torch.gather(
         patch_feats, 1,
-        ids_masked.unsqueeze(-1).expand(-1, -1, out_c),
-    )                                                             # (B, n_mask, out_c)
+        ids_masked.unsqueeze(-1).expand(-1, -1, C),
+    )                                                             # (B, n_mask, C)
 
+    # Attention from each masked patch to each visible patch, detach MAE signal
     A = torch.gather(attn, 1, ids_masked.unsqueeze(-1).expand(-1, -1, N))
     A = torch.gather(A,    2, ids_keep.unsqueeze(1).expand(-1, n_mask, -1))
-    A = (A / A.sum(dim=-1, keepdim=True).clamp(min=1e-8)).detach()
+    A = A.detach()                                                # (B, n_mask, n_vis)
 
-    sim = torch.bmm(
-        F.normalize(msk_feats, dim=-1),                          # (B, n_mask, out_c)
-        F.normalize(vis_feats, dim=-1).transpose(1, 2),          # (B, out_c, n_vis)
-    )                                                            # (B, n_mask, n_vis)
-    return (1.0 - (A * sim).sum(dim=-1)).mean()
+    cos_sim = torch.bmm(
+        F.normalize(msk_feats, dim=-1),
+        F.normalize(vis_feats, dim=-1).transpose(1, 2),
+    )                                                             # (B, n_mask, n_vis)
 
+    k = max(1, int(n_vis * top_x_pct / 100.0))
 
-def relational_loss(enc_vis_feats, unet_out, ids_keep, patch_size):
-    """
-    Pairwise cosine-similarity structure of visible patches should be the same
-    in encoder space and UNet space — prevents representation collapse on
-    visible patches without constraining the feature dimensionality.
+    _, top_idx = A.topk(k, dim=-1, largest=True)
+    _, bot_idx = A.topk(k, dim=-1, largest=False)
 
-    enc_vis_feats : (B, N_vis, D_enc) — frozen encoder output for visible patches
-    """
-    patch_feats = extract_patch_features(unet_out, patch_size)   # (B, N, out_c)
-    out_c       = patch_feats.shape[-1]
-    unet_vis    = torch.gather(
-        patch_feats, 1,
-        ids_keep.unsqueeze(-1).expand(-1, -1, out_c),
-    )                                                             # (B, N_vis, out_c)
+    top_w = torch.gather(A, 2, top_idx)
+    top_w = top_w / top_w.sum(dim=-1, keepdim=True).clamp(min=1e-8)
 
-    enc_norm  = F.normalize(enc_vis_feats.detach(), dim=-1)      # (B, N_vis, D_enc)
-    unet_norm = F.normalize(unet_vis, dim=-1)                    # (B, N_vis, out_c)
+    bot_w = 1.0 - torch.gather(A, 2, bot_idx)
+    bot_w = bot_w / bot_w.sum(dim=-1, keepdim=True).clamp(min=1e-8)
 
-    enc_sim  = enc_norm  @ enc_norm.transpose(-1, -2)            # (B, N_vis, N_vis)
-    unet_sim = unet_norm @ unet_norm.transpose(-1, -2)           # (B, N_vis, N_vis)
+    top_sim = torch.gather(cos_sim, 2, top_idx)
+    bot_sim = torch.gather(cos_sim, 2, bot_idx)
 
-    return F.mse_loss(unet_sim, enc_sim)
+    loss_pos = (1.0 - (top_w * top_sim).sum(dim=-1)).mean()
+    loss_neg = (1.0 + (bot_w * bot_sim).sum(dim=-1)).mean()
+
+    return loss_pos, loss_neg
 
 
 # ── Plot helpers ──────────────────────────────────────────────────────────────
@@ -277,19 +279,23 @@ def _draw_attn_overlay(ax, img_disp, attn_row, mask_row, query_idx, h_grid, P):
 
 def _save_plot(unet, fixed_imgs, random_imgs, save_path, k):
     """
-    4 columns per image row:
-      Original  |  Fixed seg  |  Attention  |  Random seg
+    6 columns per image row:
+      Fixed image | Fixed seg | Fixed attn | Random image | Random seg | Random attn
 
+    Attention query patch is chosen at random from each image's masked patches.
     K-means is run jointly on fixed + random features so cluster colours are
-    directly comparable across the two columns.
+    directly comparable.
     """
     unet.eval()
     with torch.no_grad():
         xf = fixed_imgs[:4].to(device)
         xr = random_imgs[:4].to(device)
 
-        latent, mask, ids_restore, ids_keep, ids_masked = mae.encoder(xf)
-        _, attn = mae.decoder(latent, ids_restore, return_attn=True)
+        latent_f, mask_f, ids_restore_f, _, _ = mae.encoder(xf)
+        _, attn_f = mae.decoder(latent_f, ids_restore_f, return_attn=True)
+
+        latent_r, mask_r, ids_restore_r, _, _ = mae.encoder(xr)
+        _, attn_r = mae.decoder(latent_r, ids_restore_r, return_attn=True)
 
         feat_f = unet(xf)                                          # (B, out_c, H, W)
         feat_r = unet(xr)
@@ -305,46 +311,60 @@ def _save_plot(unet, fixed_imgs, random_imgs, save_path, k):
     segs_f = labels[:B * H * W].reshape(B, H, W)
     segs_r = labels[B * H * W:].reshape(B, H, W)
 
-    fig, axes = plt.subplots(B, 4, figsize=(12, 3 * B))
+    fig, axes = plt.subplots(B, 6, figsize=(18, 3 * B))
     if B == 1:
         axes = axes[None]
 
     for i in range(B):
-        img_disp = _denorm(xf[i]).cpu().permute(1, 2, 0).numpy()
+        img_f_disp = _denorm(xf[i]).cpu().permute(1, 2, 0).numpy()
+        img_r_disp = _denorm(xr[i]).cpu().permute(1, 2, 0).numpy()
 
-        # Col 0 — original image (fixed batch)
-        axes[i, 0].imshow(img_disp)
-        axes[i, 0].set_title("Image")
-        axes[i, 0].axis("off")
+        # Random query patch from masked patches
+        masked_idx_f = mask_f[i].nonzero(as_tuple=True)[0]
+        query_f      = masked_idx_f[torch.randint(len(masked_idx_f), (1,)).item()].item()
 
-        # Col 1 — k-means segmentation (fixed batch)
+        masked_idx_r = mask_r[i].nonzero(as_tuple=True)[0]
+        query_r      = masked_idx_r[torch.randint(len(masked_idx_r), (1,)).item()].item()
+
+        # Col 0 — fixed image
+        axes[i, 0].imshow(img_f_disp)
+        axes[i, 0].set_title("Fixed image"); axes[i, 0].axis("off")
+
+        # Col 1 — fixed segmentation
         axes[i, 1].imshow(segs_f[i], cmap="tab10", vmin=0, vmax=k - 1,
                           interpolation="nearest")
-        axes[i, 1].set_title(f"Fixed seg  k={k}")
-        axes[i, 1].axis("off")
+        axes[i, 1].set_title(f"Fixed seg  k={k}"); axes[i, 1].axis("off")
 
-        # Col 2 — attention map with colorbar on the left
-        masked_idx = mask[i].nonzero(as_tuple=True)[0]
-        centre     = mask.shape[1] // 2
-        query      = masked_idx[(masked_idx - centre).abs().argmin()].item()
+        # Col 2 — fixed attention (random query)
         im = _draw_attn_overlay(
-            axes[i, 2],
-            img_disp,
-            attn[i, query].cpu(),
-            mask[i].cpu(),
-            query, h_grid, patch_size,
+            axes[i, 2], img_f_disp,
+            attn_f[i, query_f].cpu(), mask_f[i].cpu(),
+            query_f, h_grid, patch_size,
         )
-        axes[i, 2].set_title(f"Attn  query patch {query}")
+        axes[i, 2].set_title(f"Fixed attn  q={query_f}")
         divider = make_axes_locatable(axes[i, 2])
         cax = divider.append_axes("left", size="5%", pad=0.05)
-        fig.colorbar(im, cax=cax)
-        cax.yaxis.set_ticks_position("left")
+        fig.colorbar(im, cax=cax); cax.yaxis.set_ticks_position("left")
 
-        # Col 3 — k-means segmentation (random batch)
-        axes[i, 3].imshow(segs_r[i], cmap="tab10", vmin=0, vmax=k - 1,
+        # Col 3 — random image
+        axes[i, 3].imshow(img_r_disp)
+        axes[i, 3].set_title("Random image"); axes[i, 3].axis("off")
+
+        # Col 4 — random segmentation
+        axes[i, 4].imshow(segs_r[i], cmap="tab10", vmin=0, vmax=k - 1,
                           interpolation="nearest")
-        axes[i, 3].set_title(f"Random seg  k={k}")
-        axes[i, 3].axis("off")
+        axes[i, 4].set_title(f"Random seg  k={k}"); axes[i, 4].axis("off")
+
+        # Col 5 — random attention (random query)
+        im = _draw_attn_overlay(
+            axes[i, 5], img_r_disp,
+            attn_r[i, query_r].cpu(), mask_r[i].cpu(),
+            query_r, h_grid, patch_size,
+        )
+        axes[i, 5].set_title(f"Random attn  q={query_r}")
+        divider = make_axes_locatable(axes[i, 5])
+        cax = divider.append_axes("left", size="5%", pad=0.05)
+        fig.colorbar(im, cax=cax); cax.yaxis.set_ticks_position("left")
 
     fig.tight_layout()
     fig.savefig(save_path, dpi=80, bbox_inches="tight")
@@ -364,7 +384,7 @@ _plot_batch  = None
 for epoch in range(start_epoch, t["epochs"]):
     unet.train()
 
-    totals    = dict(consist=0.0, rel=0.0)
+    totals    = dict(loss=0.0, pos=0.0, neg=0.0)
     n_batches = 0
 
     loop = tqdm(loader, desc=f"Epoch {epoch}/{t['epochs'] - 1}",
@@ -380,12 +400,10 @@ for epoch in range(start_epoch, t["epochs"]):
             latent, mask, ids_restore, ids_keep, ids_masked = mae.encoder(imgs)
             _, attn = mae.decoder(latent, ids_restore, return_attn=True)
 
-        unet_out     = unet(imgs)
-        loss_consist = t["unet_weight"] * unet_consistency_loss(
-            unet_out, attn, mask, ids_keep, ids_masked, patch_size)
-        loss_rel     = t["rel_weight"] * relational_loss(
-            latent, unet_out, ids_keep, patch_size)
-        loss_unet    = loss_consist + loss_rel
+        unet_out          = unet(imgs)
+        loss_pos, loss_neg = attention_contrastive_loss(
+            unet_out, attn, ids_keep, ids_masked, patch_size, t["top_x_pct"])
+        loss_unet         = t["loss_weight"] * (loss_pos + loss_neg)
 
         opt_unet.zero_grad()
         loss_unet.backward()
@@ -393,10 +411,15 @@ for epoch in range(start_epoch, t["epochs"]):
             nn.utils.clip_grad_norm_(unet.parameters(), t["grad_clip"])
         opt_unet.step()
 
-        totals["consist"] += loss_consist.item()
-        totals["rel"]     += loss_rel.item()
-        n_batches         += 1
-        global_step       += 1
+        totals["loss"] += loss_unet.item()
+        totals["pos"]  += loss_pos.item()
+        totals["neg"]  += loss_neg.item()
+        n_batches      += 1
+        global_step    += 1
+
+        writer.add_scalar("train/loss", loss_unet.item(), global_step)
+        writer.add_scalar("train/pos",  loss_pos.item(),  global_step)
+        writer.add_scalar("train/neg",  loss_neg.item(),  global_step)
 
         if plot_every > 0 and global_step % plot_every == 0 and _plot_batch is not None:
             ep_dir = os.path.join(plots_dir, f"e{epoch:03d}")
@@ -405,12 +428,10 @@ for epoch in range(start_epoch, t["epochs"]):
             _save_plot(unet, _plot_batch, imgs.detach().cpu(), save_path, k=_KMEANS_K)
 
         loop.set_postfix({
-            "consist": f"{loss_consist.item():.4f}",
-            "rel":     f"{loss_rel.item():.4f}",
+            "pos": f"{loss_pos.item():.4f}",
+            "neg": f"{loss_neg.item():.4f}",
         })
 
-    writer.add_scalar("train/consist", totals["consist"] / n_batches, epoch)
-    writer.add_scalar("train/rel",     totals["rel"]     / n_batches, epoch)
 
     if (epoch + 1) % t["save_every"] == 0 or epoch == t["epochs"] - 1:
         torch.save(unet.state_dict(),
