@@ -1,0 +1,27 @@
+run_name: unet_seg
+
+data:
+  data_dir: ../ECCV/CityScapes/data/stylegan/tanh/256x256
+  img_size: 256
+  batch_size: 8
+  num_workers: 4
+
+model:
+  unet_out_channels: 64
+  unet_base_ch: 64
+  cut_skips: 2
+
+training:
+  epochs: 1000
+  save_every: 1
+  plot_every: 200
+  kmeans_every: 200
+
+  unet_lr: 1.0e-4
+  weight_decay: 0.05
+  grad_clip: 1.0
+  unet_weight:   1.0
+  rel_weight:  10.0
+  consist_temp:  10.0
+
+  geometric_sequence_gamma: 0.9
